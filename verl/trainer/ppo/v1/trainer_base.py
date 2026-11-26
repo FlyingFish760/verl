@@ -20,6 +20,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from functools import partial
 from pprint import pprint
 from typing import Any, Optional
@@ -138,8 +139,15 @@ class PPOTrainer(ABC):
         self._restored_tq_prompt_count = 0
         # Optional external horizon controller; no dependency on the research project when disabled.
         self.horizon_bridge = None
+        self._cached_prompt_batch = None
+        self._cached_cohort_id = None
+        self._prompt_batch_refresh_steps = None
         horizon_config = config.trainer.get("horizon_control")
         if horizon_config and horizon_config.get("enabled", False):
+            refresh_steps = horizon_config.get("batch_refresh_steps", 10)
+            if type(refresh_steps) is not int or refresh_steps < 1:
+                raise ValueError("trainer.horizon_control.batch_refresh_steps must be a positive integer")
+            self._prompt_batch_refresh_steps = refresh_steps
             bridge_cls = load_extern_type(horizon_config.bridge_path, horizon_config.bridge_name)
             self.horizon_bridge = bridge_cls(config)
 
@@ -723,8 +731,13 @@ class PPOTrainer(ABC):
             is_train=True,
             max_samples=self.config.data.get("train_max_samples", -1),
         )
-        if self.horizon_bridge is not None and len(self.train_dataset) != self.config.data.train_batch_size:
-            raise ValueError("Horizon control requires exactly one full batch after prompt filtering")
+        if self.horizon_bridge is not None:
+            train_batch_size = self.config.data.train_batch_size
+            if len(self.train_dataset) < train_batch_size:
+                raise ValueError("Horizon control requires at least one full batch from the dataset after prompt filtering")
+            gen_batch_size = self.config.data.get("gen_batch_size", None) or train_batch_size
+            if gen_batch_size != train_batch_size and len(self.train_dataset) % train_batch_size:
+                raise ValueError("Use gen_batch_size=train_batch_size for a dataset with an incomplete final batch")
         self.val_dataset = create_rl_dataset(
             self.config.data.val_files,
             self.config.data,
@@ -773,6 +786,8 @@ class PPOTrainer(ABC):
         )
 
         self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size
+        if self.horizon_bridge is not None:
+            self.steps_per_epoch *= self._prompt_batch_refresh_steps
 
         # adjust total_training_steps
         total_training_steps = self.steps_per_epoch * self.config.trainer.total_epochs
@@ -1498,7 +1513,7 @@ class PPOTrainer(ABC):
         return tu.get_tensordict(batch_dict)
 
     def _next_train_batch(self, num_prompts: int | None = None) -> TensorDict:
-        """Fetch and coalesce the requested number of prompts."""
+        """Fetch prompts, reusing a private template within each horizon-control cohort."""
         train_batch_size = self.config.data.train_batch_size
         if num_prompts is None:
             num_prompts = train_batch_size
@@ -1509,8 +1524,26 @@ class PPOTrainer(ABC):
                 f"({gen_batch_size}); it is submitted in whole gen_batch_size dataloader fetches."
             )
 
-        chunks = [self._fetch_one_gen_batch() for _ in range(num_prompts // gen_batch_size)]
-        batch = chunks[0] if len(chunks) == 1 else tu.concat_tensordict(chunks)
+        reuse_prompts = self.horizon_bridge is not None
+        cohort_id = None
+        if reuse_prompts:
+            if num_prompts != train_batch_size:
+                raise ValueError("Horizon prompt reuse requires one complete train batch per step")
+            if self.global_steps < 1:
+                raise ValueError("Horizon prompt reuse requires global_steps >= 1")
+            cohort_id = (self.global_steps - 1) // self._prompt_batch_refresh_steps
+
+        if not reuse_prompts or self._cached_cohort_id != cohort_id:
+            chunks = [self._fetch_one_gen_batch() for _ in range(num_prompts // gen_batch_size)]
+            batch = chunks[0] if len(chunks) == 1 else tu.concat_tensordict(chunks)
+            if reuse_prompts:
+                # Keep dataset inputs separate from each submission's mutable metadata.
+                self._cached_prompt_batch = deepcopy(batch.exclude("uid", "global_steps", "sample_horizon"))
+                self._cached_cohort_id = cohort_id
+
+        if reuse_prompts:
+            batch = deepcopy(self._cached_prompt_batch)
+            tu.assign_non_tensor_stack(batch, "uid", [str(uuid.uuid4()) for _ in range(len(batch))])
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
         return batch
 
